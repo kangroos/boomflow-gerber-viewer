@@ -25,6 +25,11 @@
         <button id="gridBtn" class="gv-btn" type="button" title="网格 (G)">网格</button>
         <button id="unitBtn" class="gv-btn" type="button" title="切换坐标单位">mm</button>
         <button id="compareBtn" class="gv-btn" type="button" title="两图层差异高亮 (C)" disabled>比对</button>
+        <select id="themeSelect" class="gv-select gv-theme-select" title="界面主题：跟随 BoomFlow / 浅色 / 暗黑 (T)" aria-label="界面主题">
+          <option value="auto">跟随主题</option>
+          <option value="light">浅色</option>
+          <option value="dark">暗黑</option>
+        </select>
         <button id="clearBtn" class="gv-btn gv-btn-ghost" type="button" title="清空所有图层">清空</button>
         <input id="fileInput" type="file" multiple hidden />
         <input id="folderInput" type="file" multiple webkitdirectory hidden />
@@ -44,6 +49,10 @@
             <span class="gv-switch" aria-hidden="true"></span>
           </label>
         </div>
+        <div class="gv-palette-bar" id="paletteBar">
+          <select id="colorScheme" class="gv-select" title="图层配色方案"></select>
+          <button id="recolorBtn" class="gv-btn gv-btn-mini" type="button" title="按当前配色方案重新分配所有图层颜色">重排</button>
+        </div>
         <div class="gv-compare-bar" id="compareBar">
           <div class="gv-compare-row">
             <span class="gv-compare-tag gv-compare-tag-a">A</span>
@@ -61,6 +70,24 @@
         <div class="gv-layer-list" id="layerList"></div>
         <details class="gv-details" id="details">
           <summary>文件、D 码与刀具信息</summary>
+          <div class="gv-scale-warning" id="scaleWarning" hidden></div>
+          <div class="gv-format-override" id="formatOverride" hidden>
+            <div class="gv-fmt-title">钻孔坐标精度 <span class="gv-fmt-hint">Allegro 常用 5:5</span></div>
+            <div class="gv-fmt-row">
+              <input id="fmtIntDec" class="gv-input" type="text" inputmode="numeric" placeholder="如 5:5" title="整数位:小数位，例如 5:5" aria-label="钻孔坐标精度，例如 5:5" />
+              <button id="fmtApplyBtn" class="gv-btn gv-btn-mini gv-btn-primary" type="button">应用</button>
+              <button id="fmtAutoBtn" class="gv-btn gv-btn-mini" type="button">恢复自动</button>
+            </div>
+            <div class="gv-fmt-msg" id="fmtOverrideMsg"></div>
+            <details class="gv-fmt-advanced" id="fmtAdvanced">
+              <summary>高级：零省略方式</summary>
+              <select id="fmtZeroMode" class="gv-select" title="零省略方式" aria-label="零省略方式">
+                <option value="fixed">定长（不省略零）</option>
+                <option value="LZ">LZ 省略前导零</option>
+                <option value="TZ">TZ 省略尾零</option>
+              </select>
+            </details>
+          </div>
           <div class="gv-details-body" id="detailsBody">导入文件后显示格式、光圈或刀具信息</div>
         </details>
       </aside>
@@ -86,6 +113,7 @@
       <span id="zoomText">—</span>
       <span id="sizeText">—</span>
       <span id="statsText">0 图元</span>
+      <button id="scaleAlert" class="gv-scale-alert" type="button" hidden title="点击查看尺度异常的钻孔层">⚠ 钻孔尺度异常</button>
       <span id="hostStatus" class="gv-host-status">沙箱就绪</span>
     </footer>
   </div>

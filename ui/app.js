@@ -2,6 +2,8 @@ import { bf } from "./sdk.js";
 import { parseGerber } from "./gerber-parser.js";
 import { parseExcellon, isExcellon } from "./excellon-parser.js";
 import { renderScene, renderDiffScene, fitView, screenToWorld, computeBounds } from "./gerber-render.js";
+import { SCHEMES, assignColors, schemeLabel, hexToRgb } from "./color-schemes.js";
+import { createColorPicker } from "./color-picker.js";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
@@ -14,6 +16,15 @@ const folderInput = $("folderInput");
 const layerList = $("layerList");
 const emptyState = $("emptyState");
 const detailsBody = $("detailsBody");
+const scaleWarning = $("scaleWarning");
+const scaleAlert = $("scaleAlert");
+const formatOverride = $("formatOverride");
+const fmtIntDec = $("fmtIntDec");
+const fmtZeroMode = $("fmtZeroMode");
+const fmtAdvanced = $("fmtAdvanced");
+const fmtApplyBtn = $("fmtApplyBtn");
+const fmtAutoBtn = $("fmtAutoBtn");
+const fmtOverrideMsg = $("fmtOverrideMsg");
 const masterToggle = $("masterToggle");
 const masterToggleWrap = $("masterToggleWrap");
 const masterToggleLabel = $("masterToggleLabel");
@@ -21,12 +32,9 @@ const compareBtn = $("compareBtn");
 const compareBar = $("compareBar");
 const compareA = $("compareA");
 const compareB = $("compareB");
-
-const PALETTE = [
-  "#ef4444", "#3b82f6", "#22c55e", "#f59e0b",
-  "#a855f7", "#06b6d4", "#ec4899", "#eab308",
-  "#f97316", "#14b8a6"
-];
+const colorSchemeEl = $("colorScheme");
+const recolorBtn = $("recolorBtn");
+const themeSelect = $("themeSelect");
 
 const state = {
   layers: [],
@@ -38,34 +46,134 @@ const state = {
   nextId: 1,
   hostConnected: false,
   savedVisibility: null,
+  colorScheme: "semantic",
+  themeMode: "auto",
+  resolvedTheme: "",
+  hostTheme: null,
+  recentColors: [],
+  activeColorLayerId: null,
   compare: { active: false, aId: null, bId: null, savedVisibility: null, stats: null }
 };
 
-function guessColor(name, index) {
-  const n = name.toLowerCase();
-  if (/drill|drl|nc|rout|rou/.test(n)) return "#f59e0b";
-  if (/outline|edge|board|gko|profile/.test(n)) return "#a855f7";
-  if (/paste|soldermask|mask|gts|gbs|sm|sp/.test(n)) return "#22c55e";
-  if (/silk|legend|gto|gbo/.test(n)) return "#f8fafc";
-  if (/bottom|bot|gbl|b_|inner2|l2|l4/.test(n)) return "#3b82f6";
-  if (/top|gnd|vcc|g1/.test(n)) return "#ef4444";
-  return PALETTE[index % PALETTE.length];
+function isDarkTheme() {
+  const explicit = document.documentElement.getAttribute("data-gv-theme");
+  if (explicit === "dark") return true;
+  if (explicit === "light") return false;
+  if (document.documentElement.classList.contains("dark")) return true;
+  const bg = getComputedStyle(document.documentElement).getPropertyValue("--gv-bg").trim();
+  const rgb = hexToRgb(bg);
+  return !!rgb && (0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b) < 128;
+}
+
+function recolorLayers(layers, used = [], { onlyAuto = false } = {}) {
+  if (!layers.length) return;
+  const targets = onlyAuto ? layers.filter((l) => l.colorAuto !== false) : layers;
+  if (!targets.length) return;
+  const reserved = used.concat(
+    onlyAuto ? layers.filter((l) => l.colorAuto === false).map((l) => l.color) : []
+  );
+  const colors = assignColors(targets, state.colorScheme, { dark: isDarkTheme(), used: reserved });
+  for (let i = 0; i < targets.length; i++) {
+    targets[i].color = colors[i];
+    targets[i].colorAuto = true;
+  }
+}
+
+const colorPicker = createColorPicker({
+  getRecent: () => state.recentColors,
+  addRecent: (hex) => {
+    state.recentColors = [hex, ...state.recentColors.filter((c) => c !== hex)].slice(0, 12);
+  },
+  onPick: (hex) => {
+    const layer = state.layers.find((l) => l.id === state.activeColorLayerId);
+    if (!layer) return;
+    layer.color = hex;
+    layer.colorAuto = false;
+    const btn = layerList.querySelector(`.gv-color-swatch[data-layer-id="${layer.id}"]`);
+    if (btn) {
+      btn.style.setProperty("--swatch", hex);
+      btn.title = `图层颜色 ${hex}（点击选择）`;
+      btn.setAttribute("aria-label", `图层颜色 ${hex}`);
+    }
+    scheduleRender();
+  }
+});
+
+for (const s of SCHEMES) {
+  const opt = document.createElement("option");
+  opt.value = s.id;
+  opt.textContent = s.label;
+  colorSchemeEl.append(opt);
+}
+colorSchemeEl.value = state.colorScheme;
+
+function applyColorScheme(scheme) {
+  state.colorScheme = scheme;
+  colorSchemeEl.value = scheme;
+  colorPicker.close();
+  if (!state.layers.length) return;
+  recolorLayers(state.layers);
+  renderLayerList();
+  render();
+}
+
+colorSchemeEl.addEventListener("change", () => applyColorScheme(colorSchemeEl.value));
+recolorBtn.addEventListener("click", () => applyColorScheme(state.colorScheme));
+
+function hostPrefersDark() {
+  const ht = state.hostTheme;
+  if (ht && (ht.mode === "dark" || ht.mode === "light")) return ht.mode === "dark";
+  return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+}
+
+function applyResolvedTheme(recolor = true) {
+  const root = document.documentElement;
+  const mode = state.themeMode === "auto" ? (hostPrefersDark() ? "dark" : "light") : state.themeMode;
+  const changed = mode !== state.resolvedTheme;
+  state.resolvedTheme = mode;
+  root.setAttribute("data-gv-theme", mode);
+  root.classList.toggle("dark", mode === "dark");
+  root.classList.toggle("light", mode === "light");
+
+  // In auto mode inherit BoomFlow's shadcn tokens; explicit light/dark uses
+  // the plugin's self-contained palette so host tokens cannot override it.
+  if (state.themeMode === "auto" && state.hostTheme) {
+    for (const [k, v] of Object.entries(state.hostTheme.vars || {})) {
+      root.style.setProperty(k, v);
+    }
+    if (state.hostTheme.styleClass) {
+      for (const cls of Array.from(root.classList)) {
+        if (cls.startsWith("style-")) root.classList.remove(cls);
+      }
+      root.classList.add(state.hostTheme.styleClass);
+    }
+  }
+
+  if (themeSelect) themeSelect.value = state.themeMode;
+  cachedGridColor = "";
+  if (changed && recolor && state.layers.length) {
+    recolorLayers(state.layers, [], { onlyAuto: true });
+    renderLayerList();
+  }
+  scheduleRender();
 }
 
 function applyTheme(theme) {
-  if (!theme) return;
-  const root = document.documentElement;
-  root.classList.toggle("dark", theme.mode === "dark");
-  if (theme.styleClass) {
-    for (const cls of Array.from(root.classList)) {
-      if (cls.startsWith("style-")) root.classList.remove(cls);
-    }
-    root.classList.add(theme.styleClass);
-  }
-  for (const [k, v] of Object.entries(theme.vars || {})) {
-    root.style.setProperty(k, v);
-  }
-  cachedGridColor = "";
+  state.hostTheme = theme || null;
+  applyResolvedTheme();
+}
+
+themeSelect.addEventListener("change", () => {
+  state.themeMode = themeSelect.value;
+  applyResolvedTheme();
+});
+
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const onSystemTheme = () => {
+    if (state.themeMode === "auto" && !state.hostTheme) applyResolvedTheme();
+  };
+  if (mq.addEventListener) mq.addEventListener("change", onSystemTheme);
 }
 
 let cachedGridColor = "";
@@ -155,17 +263,155 @@ function render(force = false, deferRebuild = false) {
   if (!deferRebuild) updateStatus();
 }
 
+let lastFmtLayerId = null;
+
+function gerberHintBbox(excludeId = null) {
+  const boxes = state.layers
+    .filter((l) => l.id !== excludeId && l.doc.kind !== "excellon" && l.doc.bbox
+      && Number.isFinite(l.doc.bbox.width) && l.doc.bbox.width > 0
+      && Number.isFinite(l.doc.bbox.height) && l.doc.bbox.height > 0)
+    .map((l) => l.doc.bbox);
+  if (!boxes.length) return null;
+  // Use the dominant (modal) layer extent rather than the union of all Gerber
+  // layers. Allegro drill-map / tool-table artwork often draws legends outside
+  // the board, inflating the union by 5x and causing a false drill scale alert
+  // on a perfectly correct .drl file. Ties favour the smaller cluster.
+  const buckets = new Map();
+  for (const b of boxes) {
+    const key = `${Math.round(b.width)}x${Math.round(b.height)}`;
+    const e = buckets.get(key) || { w: 0, h: 0, count: 0 };
+    e.w += b.width;
+    e.h += b.height;
+    e.count++;
+    buckets.set(key, e);
+  }
+  let best = null;
+  for (const e of buckets.values()) {
+    if (!best || e.count > best.count
+      || (e.count === best.count && e.w + e.h < best.w + best.h)) best = e;
+  }
+  return { width: best.w / best.count, height: best.h / best.count };
+}
+
+function drillScaleIssue(layer) {
+  if (!layer || !layer.doc || layer.doc.kind !== "excellon" || layer.formatOverride) return null;
+  const bb = layer.doc.bbox;
+  if (!bb || !Number.isFinite(bb.width) || bb.width <= 0 || bb.height <= 0) return null;
+  const fmt = layer.doc.format;
+  const zeroText = fmt.fixedWidth ? "定长" : fmt.leadingZerosStripped ? "LZ" : "TZ";
+  const hint = gerberHintBbox(layer.id);
+  const maxEdge = Math.max(bb.width, bb.height);
+  if (hint) {
+    const ratio = Math.max(bb.width / hint.width, bb.height / hint.height,
+      hint.width / bb.width, hint.height / bb.height);
+    if (ratio > 1.5) {
+      const dir = (bb.width > hint.width || bb.height > hint.height) ? "放大" : "缩小";
+      return `⚠ 钻孔尺度与板框不一致（约 ${ratio.toFixed(1)} 倍，${dir}）：当前 FILE_FORMAT=${fmt.xInt}:${fmt.xDec} ${zeroText}，钻孔 ${bb.width.toFixed(1)}×${bb.height.toFixed(1)} mm，板框 ${hint.width.toFixed(1)}×${hint.height.toFixed(1)} mm。请在下方手动指定正确格式，或核对单位 / 坐标原点。`;
+  }
+} else if (maxEdge > (layer.doc.unit === "INCH" ? 80 : 2000)) {
+    return `⚠ 钻孔跨度异常（${maxEdge.toFixed(0)} mm）：当前 FILE_FORMAT=${fmt.xInt}:${fmt.xDec} ${zeroText}，请在下方手动指定正确格式，避免静默显示错图。`;
+  }
+  return null;
+}
+
+function updateScaleAlert() {
+  const bad = state.layers.filter((l) => l.visible && drillScaleIssue(l));
+  scaleAlert.hidden = !bad.length;
+  if (bad.length) {
+    scaleAlert.textContent = `⚠ 钻孔尺度异常 (${bad.length})`;
+    // Expose the manual format control immediately instead of hiding it behind
+    // a collapsed details section, and keep it scrolled into view in short panels.
+    if (!$("details").open) {
+      $("details").open = true;
+      requestAnimationFrame(() => formatOverride.scrollIntoView({ block: "nearest" }));
+    }
+  }
+}
+
+function hasExplicitExcellonFormat(text) {
+  return /(?:FILE_FORMAT|FORMAT)\s*=?\s*\{?\d+\s*:\s*\d+/i.test(String(text || ""));
+}
+
+// Drill and route files generated from one board share the same nc_param.txt
+// fixed-point format. Propagate a user-confirmed (locked) format to every other
+// headerless Excellon layer, and re-check newly imported layers against the
+// Gerber board outline. Layers with an explicit ;FILE_FORMAT always keep theirs.
+function syncExcellonFormats(addedLayers = []) {
+  const addedIds = new Set(addedLayers.map((l) => l.id));
+  const hintBbox = gerberHintBbox();
+  const locked = [...state.layers].reverse().find(
+    (l) => l.doc && l.doc.kind === "excellon" && l.formatOverride
+  );
+  const peer = locked ? {
+    xInt: locked.formatOverride.xInt,
+    xDec: locked.formatOverride.xDec,
+    zeroMode: locked.formatOverride.zeroMode,
+    source: locked.name
+  } : null;
+  for (const layer of state.layers) {
+    if (!layer.doc || layer.doc.kind !== "excellon" || !layer.rawText || layer.formatOverride) continue;
+    if (hasExplicitExcellonFormat(layer.rawText)) continue;
+    if (!peer && !addedIds.has(layer.id)) continue;
+    const old = layer.doc;
+    const doc = parseExcellon(layer.rawText, layer.name, hintBbox, null, peer);
+    const oldWarns = old.stats && old.stats.warnings ? old.stats.warnings.join("|") : "";
+    const newWarns = doc.stats && doc.stats.warnings ? doc.stats.warnings.join("|") : "";
+    if (doc.format.xInt !== old.format.xInt || doc.format.xDec !== old.format.xDec
+      || !!doc.format.fixedWidth !== !!old.format.fixedWidth
+      || doc.format.leadingZerosStripped !== old.format.leadingZerosStripped
+      || newWarns !== oldWarns) {
+      layer.doc = doc;
+    }
+  }
+}
+
+function applyFormatOverride(layer, override) {
+  if (!layer || !layer.doc || layer.doc.kind !== "excellon" || !layer.rawText) return;
+  const doc = parseExcellon(layer.rawText, layer.name, gerberHintBbox(layer.id), override);
+  layer.doc = doc;
+  layer.formatOverride = override;
+  fmtOverrideMsg.textContent = override
+    ? `已按 ${override.xInt}:${override.xDec} ${override.zeroMode === "fixed" ? "定长" : override.zeroMode} 重新解析`
+    : "已恢复自动推断";
+  fmtOverrideMsg.classList.remove("is-error");
+  lastFmtLayerId = null;
+  syncExcellonFormats();
+  renderDetails();
+  renderLayerList();
+  fit();
+}
+
 function renderDetails() {
   const layer = state.layers.find((l) => l.id === state.selectedId) || state.layers[0];
   if (!layer) {
     detailsBody.textContent = "导入文件后显示格式与光圈信息";
+    scaleWarning.hidden = true;
+    formatOverride.hidden = true;
+    updateScaleAlert();
     return;
   }
+  const isDrill = layer.doc.kind === "excellon";
+  const issue = drillScaleIssue(layer);
+  formatOverride.hidden = !isDrill;
+  if (isDrill && lastFmtLayerId !== layer.id) {
+    // When the inferred scale is suspect, leave the format field blank so that
+    // clicking "apply" cannot silently lock in the wrong inferred format.
+    fmtIntDec.value = issue && !layer.formatOverride ? "" : `${layer.doc.format.xInt}:${layer.doc.format.xDec}`;
+    fmtZeroMode.value = layer.doc.format.fixedWidth ? "fixed" : layer.doc.format.leadingZerosStripped ? "LZ" : "TZ";
+    fmtOverrideMsg.textContent = layer.formatOverride
+      ? `已按 ${layer.formatOverride.xInt}:${layer.formatOverride.xDec} 显示（手动）`
+      : "若钻孔比板框大 10 倍，填 5:5 后点应用";
+    fmtOverrideMsg.classList.remove("is-error");
+    lastFmtLayerId = layer.id;
+  }
+  scaleWarning.hidden = !issue;
+  if (issue) scaleWarning.textContent = issue;
+  updateScaleAlert();
   const doc = layer.doc;
   const fmt = doc.format;
   const lines = [`文件: ${doc.name}`];
   if (doc.kind === "excellon") {
-    lines.push(`格式: Excellon NC Drill  FILE_FORMAT=${fmt.xInt}:${fmt.xDec}  ${fmt.leadingZerosStripped ? "LZ" : "TZ"}  单位: ${doc.unit}${fmt.incremental ? "  增量坐标" : ""}`);
+    lines.push(`格式: Excellon NC Drill  FILE_FORMAT=${fmt.xInt}:${fmt.xDec}  ${fmt.fixedWidth ? "定长" : fmt.leadingZerosStripped ? "LZ" : "TZ"}  单位: ${doc.unit}${fmt.incremental ? "  增量坐标" : ""}${layer.formatOverride ? "  [手动指定]" : ""}`);
     lines.push(`孔位: ${doc.stats.drill} 孔${doc.stats.slot ? ` / ${doc.stats.slot} 槽段 (直线 ${doc.stats.line}, 圆弧 ${doc.stats.arc})` : ""}${doc.drillType ? `  类型: ${doc.drillType}` : ""}`);
     const tools = doc.tools.slice(0, 40);
     if (tools.length) {
@@ -194,11 +440,14 @@ function renderDetails() {
   const bb = doc.bbox;
   if (bb && Number.isFinite(bb.minX)) {
     lines.push(`坐标范围: X ${bb.minX.toFixed(3)} ~ ${bb.maxX.toFixed(3)} mm, Y ${bb.minY.toFixed(3)} ~ ${bb.maxY.toFixed(3)} mm (${bb.width.toFixed(3)} × ${bb.height.toFixed(3)} mm)`);
-    const others = computeBounds(state.layers.filter((l) => l.id !== layer.id && l.visible));
-    if (Number.isFinite(others.minX) && (
-      bb.maxX < others.minX || bb.minX > others.maxX || bb.maxY < others.minY || bb.minY > others.maxY
-    )) {
-      lines.push("提示: 该层坐标范围与当前显示的其它层不重叠，请核对单位 / 坐标原点是否一致");
+    const otherLayers = state.layers.filter((l) => l.id !== layer.id && l.visible);
+    if (otherLayers.length) {
+      const others = computeBounds(otherLayers);
+      if (Number.isFinite(others.minX) && (
+        bb.maxX < others.minX || bb.minX > others.maxX || bb.maxY < others.minY || bb.minY > others.maxY
+      )) {
+        lines.push("提示: 该层坐标范围与当前显示的其它层不重叠，请核对单位 / 坐标原点是否一致");
+      }
     }
   }
   if (doc.stats.warningCount) {
@@ -228,6 +477,7 @@ function renderCompareBar() {
 
 function enterCompare() {
   if (state.layers.length < 2) return;
+  colorPicker.close();
   if (!state.compare.active) {
     state.compare.savedVisibility = Object.fromEntries(state.layers.map((l) => [l.id, l.visible]));
   }
@@ -258,9 +508,12 @@ function exitCompare() {
 function renderLayerList() {
   layerList.textContent = "";
   const comparing = state.compare.active;
+  colorSchemeEl.disabled = comparing || !state.layers.length;
+  recolorBtn.disabled = comparing || !state.layers.length;
   for (const layer of state.layers) {
     const el = document.createElement("div");
     el.className = "gv-layer";
+    el.dataset.layerId = String(layer.id);
     if (!layer.visible) el.classList.add("is-hidden");
     if (layer.id === state.selectedId) el.classList.add("is-selected");
     const roleA = comparing && layer.id === state.compare.aId;
@@ -285,14 +538,18 @@ function renderLayerList() {
       renderLayerList();
     });
 
-    const color = document.createElement("input");
-    color.type = "color";
-    color.value = layer.color;
+    const color = document.createElement("button");
+    color.type = "button";
+    color.className = "gv-color-swatch";
+    color.dataset.layerId = String(layer.id);
+    color.style.setProperty("--swatch", layer.color);
     color.disabled = comparing;
-    color.title = comparing ? "比对模式使用固定差异三色" : "图层颜色";
-    color.addEventListener("input", () => {
-      layer.color = color.value;
-      scheduleRender();
+    color.title = comparing ? "比对模式使用固定差异三色" : `图层颜色 ${layer.color}（点击选择）`;
+    color.setAttribute("aria-label", `图层颜色 ${layer.color}`);
+    color.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.activeColorLayerId = layer.id;
+      colorPicker.open(color, layer.color);
     });
 
     const name = document.createElement("span");
@@ -459,11 +716,14 @@ function parseInWorker(worker, name, text) {
   });
 }
 
-const IMPORT_EXT = /^(art|gbr|ger|gko|g\d{1,2}|gm\d{0,2}|gml|drl|rou|xln|nc|drill|txt|tap|cnc|ncf|ncr|pho|fab|out|pth|npth|drd|sol|mas|msk|pad|plk|scr|sts)$/;
-const SKIP_EXT = /^(exe|dll|zip|rar|7z|pdf|png|jpe?g|gif|bmp|ico|json|xml|ya?ml|md|bat|cmd|ps1|sh|py|mjs|js|css|html?|db|sqlite|log|tmp|bak|lock|gbrjob|dsn|brd)$/;
+const IMPORT_EXT = /^(art|gbr|ger|gko|g\d{1,2}|gm\d{0,2}|gml|drl|rou|xln|nc|drill|tap|cnc|ncf|ncr|pho|fab|out|pth|npth|drd|sol|mas|msk|pad|plk|scr|sts)$/;
+// Note: .txt and other text/config/report files (e.g. Allegro nc_param.txt,
+// drill logs) are deliberately excluded: they are not artwork and can be
+// misidentified as Excellon/Gerber by content sniffing.
+const SKIP_EXT = /^(exe|dll|zip|rar|7z|pdf|png|jpe?g|gif|bmp|ico|json|xml|ya?ml|md|txt|text|cfg|conf|ini|csv|tsv|dat|asc|nfo|doc|docx|xls|xlsx|ppt|pptx|rtf|sql|par|rpt|lst|lis|bat|cmd|ps1|sh|py|mjs|js|css|html?|db|sqlite|log|tmp|bak|lock|gbrjob|dsn|brd)$/;
 
 function isImportCandidate(name, strict) {
-  const m = /\.([^.]+)$/.exec(String(name || "").toLowerCase());
+  const m = /\.([^.]+)$/.exec(String(name || "").trim().toLowerCase());
   const ext = m ? m[1] : "";
   if (SKIP_EXT.test(ext)) return false;
   if (!strict) return true;
@@ -512,6 +772,8 @@ async function addFiles(fileList, options = {}) {
   }
   let worker = getParseWorker();
   let added = 0;
+  const existingColors = state.layers.map((l) => l.color);
+  const addedLayers = [];
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     $("statsText").textContent = `正在解析 ${i + 1}/${files.length}: ${file.name}`;
@@ -541,9 +803,12 @@ async function addFiles(fileList, options = {}) {
         doc,
         visible: true,
         opacity: 0.92,
-        color: guessColor(file.name, state.layers.length)
+        color: "#ef4444",
+        colorAuto: true
       };
       state.layers.push(layer);
+      addedLayers.push(layer);
+      if (doc.kind === "excellon") layer.rawText = text;
       state.selectedId = layer.id;
       added++;
     } catch (err) {
@@ -553,6 +818,10 @@ async function addFiles(fileList, options = {}) {
     }
   }
   if (added) {
+    // Headerless Excellon files are re-checked against the Gerber board scale and
+    // inherit the format confirmed on a sibling .drl/.rou from the same board.
+    syncExcellonFormats(addedLayers);
+    recolorLayers(addedLayers, existingColors);
     renderCompareBar();
     renderLayerList();
     renderDetails();
@@ -687,6 +956,7 @@ $("unitBtn").addEventListener("click", () => {
   updateStatus();
 });
 $("clearBtn").addEventListener("click", () => {
+  colorPicker.close();
   state.layers = [];
   state.selectedId = null;
   state.savedVisibility = null;
@@ -776,7 +1046,46 @@ document.addEventListener("keydown", (e) => {
   else if (k === "-") zoomBy(1 / 1.3);
   else if (k === "r") fit((state.view.rotation + 90) % 360);
   else if (k === "g") { state.grid = !state.grid; render(); }
+  else if (k === "t") {
+    state.themeMode = state.resolvedTheme === "dark" ? "light" : "dark";
+    applyResolvedTheme();
+  }
   else if (k === "c") { if (state.compare.active) exitCompare(); else enterCompare(); }
+});
+
+fmtApplyBtn.addEventListener("click", () => {
+  const layer = state.layers.find((l) => l.id === state.selectedId) || state.layers[0];
+  if (!layer || !layer.doc || layer.doc.kind !== "excellon" || !layer.rawText) return;
+  const m = /^\s*(\d{1,2})\s*:\s*(\d{1,2})\s*$/.exec(fmtIntDec.value);
+  if (!m) {
+    fmtOverrideMsg.textContent = "格式应为 整数位:小数位，例如 5:5";
+    fmtOverrideMsg.classList.add("is-error");
+    return;
+  }
+  const xInt = parseInt(m[1], 10), xDec = parseInt(m[2], 10);
+  if (xInt < 1 || xInt > 6 || xDec < 0 || xDec > 6 || xInt + xDec > 12) {
+    fmtOverrideMsg.textContent = "整数位 1–6、小数位 0–6，且总位数不超过 12";
+    fmtOverrideMsg.classList.add("is-error");
+    return;
+  }
+  applyFormatOverride(layer, { xInt, xDec, zeroMode: fmtZeroMode.value });
+});
+fmtIntDec.addEventListener("keydown", (e) => { if (e.key === "Enter") fmtApplyBtn.click(); });
+fmtAdvanced.addEventListener("toggle", () => {
+  if (fmtAdvanced.open) requestAnimationFrame(() => fmtZeroMode.scrollIntoView({ block: "nearest" }));
+});
+fmtAutoBtn.addEventListener("click", () => {
+  const layer = state.layers.find((l) => l.id === state.selectedId) || state.layers[0];
+  if (layer && layer.doc && layer.doc.kind === "excellon") applyFormatOverride(layer, null);
+});
+scaleAlert.addEventListener("click", () => {
+  const bad = state.layers.find((l) => l.visible && drillScaleIssue(l));
+  if (!bad) return;
+  state.selectedId = bad.id;
+  $("details").open = true;
+  renderLayerList();
+  renderDetails();
+  formatOverride.scrollIntoView({ block: "nearest" });
 });
 
 if (typeof ResizeObserver !== "undefined") {
@@ -798,4 +1107,6 @@ async function bootstrap() {
   render();
 }
 
+// Initialize theme tokens immediately (offline preview has no host handshake).
+applyResolvedTheme(false);
 void bootstrap();
