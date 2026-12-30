@@ -6,7 +6,11 @@ import { renderScene, renderDiffScene, fitView, screenToWorld, computeBounds } f
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
 const stage = $("stage");
+const sidebar = $("sidebar");
+const sidebarResizer = $("sidebarResizer");
+const bodyEl = document.querySelector(".gv-body");
 const fileInput = $("fileInput");
+const folderInput = $("folderInput");
 const layerList = $("layerList");
 const emptyState = $("emptyState");
 const detailsBody = $("detailsBody");
@@ -61,6 +65,16 @@ function applyTheme(theme) {
   for (const [k, v] of Object.entries(theme.vars || {})) {
     root.style.setProperty(k, v);
   }
+  cachedGridColor = "";
+}
+
+let cachedGridColor = "";
+function getGridColor() {
+  if (!cachedGridColor) {
+    cachedGridColor = getComputedStyle(document.documentElement).getPropertyValue("--gv-border").trim()
+      || "rgba(128,128,128,0.16)";
+  }
+  return cachedGridColor;
 }
 
 function updateStatus() {
@@ -109,10 +123,23 @@ function syncMasterToggle() {
   }
 }
 
-function render() {
+let layoutDragging = false;
+let renderScheduled = false;
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    render(false, dragging || layoutDragging);
+  });
+}
+
+function render(force = false, deferRebuild = false) {
   const opts = {
     grid: state.grid,
-    gridColor: getComputedStyle(document.documentElement).getPropertyValue("--gv-border").trim() || "rgba(128,128,128,0.16)"
+    gridColor: getGridColor(),
+    forceFull: force,
+    deferRebuild
   };
   if (state.compare.active) {
     const a = state.layers.find((l) => l.id === state.compare.aId);
@@ -125,7 +152,7 @@ function render() {
     state.compare.stats = null;
     renderScene(canvas, state.layers, state.view, opts);
   }
-  updateStatus();
+  if (!deferRebuild) updateStatus();
 }
 
 function renderDetails() {
@@ -265,7 +292,7 @@ function renderLayerList() {
     color.title = comparing ? "比对模式使用固定差异三色" : "图层颜色";
     color.addEventListener("input", () => {
       layer.color = color.value;
-      render();
+      scheduleRender();
     });
 
     const name = document.createElement("span");
@@ -339,7 +366,7 @@ function renderLayerList() {
     op.title = comparing ? "比对模式使用固定差异三色" : "不透明度";
     op.addEventListener("input", () => {
       layer.opacity = parseFloat(op.value);
-      render();
+      scheduleRender();
     });
     meta.append(tag, op);
 
@@ -382,19 +409,131 @@ function zoomBy(factor, anchorX, anchorY) {
   const after = screenToWorld(ax, ay, state.view, w, h);
   state.view.centerX += before.x - after.x;
   state.view.centerY += before.y - after.y;
-  render();
+  scheduleRender();
 }
 
-async function addFiles(fileList) {
-  const files = Array.from(fileList || []);
-  if (!files.length) return;
+// Off-main-thread parsing keeps the UI responsive while reading 30+ large files.
+let parseWorker = null;
+let workerBroken = false;
+let workerReqSeq = 0;
+let pendingParse = null;
+
+function getParseWorker() {
+  if (workerBroken) return null;
+  if (parseWorker) return parseWorker;
+  try {
+    const w = new Worker("./parse-worker.js", { type: "module" });
+    w.onerror = () => {
+      workerBroken = true;
+      if (pendingParse) { const rej = pendingParse.reject; pendingParse = null; rej(new Error("parser worker failed")); }
+      try { w.terminate(); } catch (_) {}
+      parseWorker = null;
+    };
+    parseWorker = w;
+    return w;
+  } catch (_) {
+    workerBroken = true;
+    return null;
+  }
+}
+
+function parseInWorker(worker, name, text) {
+  return new Promise((resolve, reject) => {
+    const id = ++workerReqSeq;
+    const onMessage = (e) => {
+      if (!e.data || e.data.id !== id) return;
+      worker.removeEventListener("message", onMessage);
+      if (pendingParse && pendingParse.id === id) pendingParse = null;
+      if (e.data.ok) resolve(e.data.doc);
+      else reject(new Error(e.data.error || "parse failed"));
+    };
+    worker.addEventListener("message", onMessage);
+    pendingParse = { id, reject: (err) => { worker.removeEventListener("message", onMessage); reject(err); } };
+    try {
+      worker.postMessage({ id, name, text });
+    } catch (err) {
+      worker.removeEventListener("message", onMessage);
+      pendingParse = null;
+      reject(err);
+    }
+  });
+}
+
+const IMPORT_EXT = /^(art|gbr|ger|gko|g\d{1,2}|gm\d{0,2}|gml|drl|rou|xln|nc|drill|txt|tap|cnc|ncf|ncr|pho|fab|out|pth|npth|drd|sol|mas|msk|pad|plk|scr|sts)$/;
+const SKIP_EXT = /^(exe|dll|zip|rar|7z|pdf|png|jpe?g|gif|bmp|ico|json|xml|ya?ml|md|bat|cmd|ps1|sh|py|mjs|js|css|html?|db|sqlite|log|tmp|bak|lock|gbrjob|dsn|brd)$/;
+
+function isImportCandidate(name, strict) {
+  const m = /\.([^.]+)$/.exec(String(name || "").toLowerCase());
+  const ext = m ? m[1] : "";
+  if (SKIP_EXT.test(ext)) return false;
+  if (!strict) return true;
+  return ext ? IMPORT_EXT.test(ext) : false;
+}
+
+function getDropEntries(dt) {
+  const items = dt && dt.items ? Array.from(dt.items) : [];
+  return items
+    .filter((it) => it.kind === "file" && typeof it.webkitGetAsEntry === "function")
+    .map((it) => it.webkitGetAsEntry())
+    .filter(Boolean);
+}
+
+async function collectDroppedFiles(entries, dt) {
+  if (!entries.length) return Array.from((dt && dt.files) || []);
+  const out = [];
+  async function walk(entry) {
+    if (entry.isFile) {
+      try {
+        out.push(await new Promise((res, rej) => entry.file(res, rej)));
+      } catch (_) {}
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child);
+      }
+    }
+  }
+  for (const entry of entries) await walk(entry);
+  return out;
+}
+
+async function addFiles(fileList, options = {}) {
+  const strict = !!options.strict;
+  const files = Array.from(fileList || [])
+    .filter((f) => isImportCandidate(f.name, strict))
+    .sort((a, b) => String(a.webkitRelativePath || a.name).localeCompare(
+      String(b.webkitRelativePath || b.name), undefined, { numeric: true }
+    ));
+  if (!files.length) {
+    $("statsText").textContent = strict ? "所选目录未发现光绘 / 钻孔文件" : "0 图元";
+    return;
+  }
+  let worker = getParseWorker();
   let added = 0;
-  for (const file of files) {
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    $("statsText").textContent = `正在解析 ${i + 1}/${files.length}: ${file.name}`;
+    // Give the browser a frame between big files so the UI stays responsive.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     try {
       const text = await file.text();
-      const doc = isExcellon(text, file.name)
-        ? parseExcellon(text, file.name)
-        : parseGerber(text, file.name);
+      const parseMain = () => (isExcellon(text, file.name) ? parseExcellon(text, file.name) : parseGerber(text, file.name));
+      let doc;
+      if (worker) {
+        try {
+          doc = await parseInWorker(worker, file.name, text);
+        } catch (parseErr) {
+          // Worker creation can succeed while its script load fails later
+          // (e.g. CSP restriction); retry this file on the main thread.
+          if (!workerBroken) throw parseErr;
+          worker = null;
+          doc = parseMain();
+        }
+      } else {
+        doc = parseMain();
+      }
       if (!doc.primitives.length && !doc.stats.warningCount) continue;
       const layer = {
         id: `L${state.nextId++}`,
@@ -408,7 +547,7 @@ async function addFiles(fileList) {
       state.selectedId = layer.id;
       added++;
     } catch (err) {
-      if (state.hostConnected) {
+      if (state.hostConnected && !strict) {
         await bf.log("error", `Failed to parse ${file.name}: ${err && err.message ? err.message : String(err)}`);
       }
     }
@@ -419,6 +558,8 @@ async function addFiles(fileList) {
     renderDetails();
     fit();
     if (state.hostConnected) await bf.log("info", `Imported ${added} Gerber/drill file(s)`);
+  } else if (strict) {
+    $("statsText").textContent = "所选目录未发现可解析的光绘 / 钻孔文件";
   }
 }
 
@@ -459,12 +600,75 @@ compareB.addEventListener("change", () => {
   render();
 });
 
+// Left layer panel width resizer: drag left/right to resize the canvas area.
+const DEFAULT_SIDEBAR_WIDTH = 248;
+const MIN_SIDEBAR_WIDTH = 156;
+const MAX_SIDEBAR_WIDTH = 560;
+
+function applySidebarWidth(px) {
+  const limit = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, window.innerWidth * 0.6));
+  const w = Math.round(Math.max(MIN_SIDEBAR_WIDTH, Math.min(limit, px)));
+  document.documentElement.style.setProperty("--gv-sidebar-width", `${w}px`);
+  return w;
+}
+
+let resizerStartX = 0;
+let resizerStartWidth = DEFAULT_SIDEBAR_WIDTH;
+sidebarResizer.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (getComputedStyle(bodyEl).flexDirection === "column") return;
+  e.preventDefault();
+  layoutDragging = true;
+  resizerStartX = e.clientX;
+  resizerStartWidth = sidebar.getBoundingClientRect().width || DEFAULT_SIDEBAR_WIDTH;
+  sidebarResizer.classList.add("is-resizing");
+  document.body.classList.add("gv-is-resizing");
+  try { sidebarResizer.setPointerCapture(e.pointerId); } catch (_) {}
+});
+sidebarResizer.addEventListener("pointermove", (e) => {
+  if (!layoutDragging) return;
+  applySidebarWidth(resizerStartWidth + (e.clientX - resizerStartX));
+});
+const endSidebarResize = () => {
+  if (!layoutDragging) return;
+  layoutDragging = false;
+  sidebarResizer.classList.remove("is-resizing");
+  document.body.classList.remove("gv-is-resizing");
+  applySidebarWidth(sidebar.getBoundingClientRect().width);
+  scheduleRender();
+};
+sidebarResizer.addEventListener("pointerup", endSidebarResize);
+sidebarResizer.addEventListener("pointercancel", endSidebarResize);
+sidebarResizer.addEventListener("lostpointercapture", endSidebarResize);
+sidebarResizer.addEventListener("dblclick", () => {
+  applySidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+  scheduleRender();
+});
+sidebarResizer.addEventListener("keydown", (e) => {
+  const step = e.shiftKey ? 48 : 16;
+  const cur = sidebar.getBoundingClientRect().width || DEFAULT_SIDEBAR_WIDTH;
+  let next = null;
+  if (e.key === "ArrowLeft") next = cur - step;
+  else if (e.key === "ArrowRight") next = cur + step;
+  else if (e.key === "Home") next = DEFAULT_SIDEBAR_WIDTH;
+  if (next === null) return;
+  e.preventDefault();
+  applySidebarWidth(next);
+  scheduleRender();
+});
+
 // Toolbar actions
 $("importBtn").addEventListener("click", () => fileInput.click());
 $("emptyImportBtn").addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
   void addFiles(fileInput.files);
   fileInput.value = "";
+});
+$("folderBtn").addEventListener("click", () => folderInput.click());
+$("emptyFolderBtn").addEventListener("click", () => folderInput.click());
+folderInput.addEventListener("change", () => {
+  void addFiles(folderInput.files, { strict: true });
+  folderInput.value = "";
 });
 $("fitBtn").addEventListener("click", () => fit());
 $("zoomInBtn").addEventListener("click", () => zoomBy(1.3));
@@ -506,7 +710,9 @@ stage.addEventListener("dragleave", (e) => {
 stage.addEventListener("drop", (e) => {
   e.preventDefault();
   stage.classList.remove("is-dragover");
-  void addFiles(e.dataTransfer && e.dataTransfer.files);
+  const entries = getDropEntries(e.dataTransfer);
+  const droppedDir = entries.some((en) => en.isDirectory);
+  void collectDroppedFiles(entries, e.dataTransfer).then((files) => addFiles(files, { strict: droppedDir }));
 });
 
 // Zoom / pan / cursor readout
@@ -541,7 +747,7 @@ canvas.addEventListener("pointermove", (e) => {
     lastY = e.clientY;
     state.view.centerX -= p1.x - p0.x;
     state.view.centerY -= p1.y - p0.y;
-    render();
+    scheduleRender();
     return;
   }
   const p = screenToWorld(e.clientX - rect.left, e.clientY - rect.top, state.view, w, h);
@@ -552,8 +758,12 @@ canvas.addEventListener("pointermove", (e) => {
   }
 });
 const endDrag = () => {
+  if (!dragging) return;
   dragging = false;
   canvas.classList.remove("is-panning");
+  // No forced full redraw on release: the padded pan cache already covers the
+  // viewport, so forcing a rebuild would flash/stall right after dragging.
+  scheduleRender();
 };
 canvas.addEventListener("pointerup", endDrag);
 canvas.addEventListener("pointercancel", endDrag);
@@ -570,9 +780,9 @@ document.addEventListener("keydown", (e) => {
 });
 
 if (typeof ResizeObserver !== "undefined") {
-  new ResizeObserver(() => render()).observe(stage);
+  new ResizeObserver(() => scheduleRender()).observe(stage);
 } else {
-  window.addEventListener("resize", () => render());
+  window.addEventListener("resize", () => scheduleRender());
 }
 
 async function bootstrap() {

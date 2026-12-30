@@ -9,6 +9,7 @@
   --gv-muted-fg: var(--muted-foreground, #71717a);
   --gv-accent: var(--accent, #f4f4f5);
   --gv-radius: var(--radius, 0.5rem);
+  --gv-sidebar-width: 248px;
 }
 
 * { box-sizing: border-box; }
@@ -110,13 +111,66 @@ html, body {
 }
 
 .gv-sidebar {
-  width: 248px;
-  flex: 0 0 248px;
+  width: var(--gv-sidebar-width);
+  flex: 0 0 var(--gv-sidebar-width);
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--gv-border);
   background: var(--gv-card);
+  min-width: 0;
   min-height: 0;
+}
+
+.gv-resizer {
+  position: relative;
+  z-index: 3;
+  flex: 0 0 9px;
+  width: 9px;
+  margin: 0 -5px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.gv-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 1px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+.gv-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 3px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--gv-border);
+  transition: background 120ms ease, height 120ms ease;
+}
+.gv-resizer:hover::after,
+.gv-resizer:focus-visible::after,
+.gv-resizer.is-resizing::after {
+  background: var(--gv-primary);
+  height: 46px;
+}
+.gv-resizer:hover::before,
+.gv-resizer:focus-visible::before,
+.gv-resizer.is-resizing::before {
+  background: var(--gv-primary);
+}
+body.gv-is-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+body.gv-is-resizing .gv-stage,
+body.gv-is-resizing #canvas {
+  pointer-events: none;
 }
 
 .gv-sidebar-head {
@@ -407,7 +461,8 @@ html, body {
 .gv-empty.is-hidden { display: none; }
 .gv-empty-icon { font-size: 40px; color: var(--gv-muted-fg); opacity: 0.6; }
 .gv-empty h2 { margin: 0; font-size: 16px; font-weight: 600; }
-.gv-empty p { margin: 0 0 6px; max-width: 400px; color: var(--gv-muted-fg); line-height: 1.6; font-size: 12px; }
+.gv-empty p { margin: 0 0 6px; max-width: 460px; color: var(--gv-muted-fg); line-height: 1.6; font-size: 12px; }
+.gv-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 
 .gv-drop-hint {
   position: absolute;
@@ -445,6 +500,7 @@ html, body {
   .gv-badge { display: none; }
   .gv-btn { padding: 4px 7px; font-size: 11px; }
   .gv-body { flex-direction: column; }
+  .gv-resizer { display: none; }
   .gv-sidebar {
     width: 100%;
     flex: 0 0 auto;
